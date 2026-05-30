@@ -140,6 +140,41 @@ class TestToolToFunctionSchema:
         assert "duration_minutes" in required
         assert "is_priority" not in required
 
+    def test_tool_with_array_and_object_parameters(self):
+        """Test converting structured parameter types without string downgrades."""
+        tool = MockToolModel(
+            tool_uuid="test-uuid-structured",
+            name="Structured Tool",
+            description="Accepts structured JSON arguments",
+            category="http_api",
+            definition={
+                "schema_version": 1,
+                "type": "http_api",
+                "config": {
+                    "method": "POST",
+                    "url": "https://api.example.com/structured",
+                    "parameters": [
+                        {
+                            "name": "columns",
+                            "type": "array",
+                            "description": "Column specs",
+                            "required": True,
+                        },
+                        {
+                            "name": "row",
+                            "type": "object",
+                            "description": "Row payload",
+                            "required": True,
+                        },
+                    ],
+                },
+            },
+        )
+
+        props = tool_to_function_schema(tool)["function"]["parameters"]["properties"]
+        assert props["columns"]["type"] == "array"
+        assert props["row"]["type"] == "object"
+
     def test_preset_parameters_are_not_exposed_to_llm_schema(self):
         """Test that preset parameters are injected at runtime, not shown to the LLM."""
         tool = MockToolModel(
@@ -548,6 +583,112 @@ class TestExecuteHttpTool:
             call_kwargs = mock_client.request.call_args.kwargs
             assert call_kwargs["headers"]["X-API-Key"] == "secret-key"
             assert call_kwargs["headers"]["X-Custom-Header"] == "custom-value"
+
+    @pytest.mark.asyncio
+    async def test_internal_tool_request_includes_signed_identity_headers(self):
+        """Test that allowlisted internal tools receive signed runtime identity."""
+        tool = MockToolModel(
+            tool_uuid="test-uuid",
+            name="Taylor Vault",
+            description="Internal Taylor tool",
+            category="http_api",
+            definition={
+                "schema_version": 1,
+                "type": "http_api",
+                "config": {
+                    "method": "GET",
+                    "url": "http://tool-server:8080/vault/search",
+                    "timeout_ms": 5000,
+                },
+            },
+        )
+
+        with patch.dict(
+            "os.environ",
+            {
+                "DOGRAH_SIGNED_TOOL_HOSTS": "tool-server:8080",
+                "DOGRAH_TOOL_CALL_SECRET": "test-secret",
+            },
+        ):
+            with patch(
+                "api.services.workflow.tools.custom_tool.time.time",
+                return_value=123,
+            ):
+                with patch(
+                    "api.services.workflow.tools.custom_tool.httpx.AsyncClient"
+                ) as mock_client_class:
+                    mock_client = AsyncMock()
+                    mock_response = Mock()
+                    mock_response.status_code = 200
+                    mock_response.json.return_value = {"ok": True}
+                    mock_client.request.return_value = mock_response
+                    mock_client_class.return_value.__aenter__.return_value = mock_client
+
+                    result = await execute_http_tool(
+                        tool,
+                        {"q": "hello"},
+                        user_id=7,
+                        organization_id=11,
+                        workflow_id=13,
+                        workflow_run_id=17,
+                    )
+
+        assert result["status"] == "success"
+        headers = mock_client.request.call_args.kwargs["headers"]
+        assert headers["X-Dograh-User-Id"] == "7"
+        assert headers["X-Dograh-Organization-Id"] == "11"
+        assert headers["X-Dograh-Workflow-Id"] == "13"
+        assert headers["X-Dograh-Workflow-Run-Id"] == "17"
+        assert headers["X-Dograh-Timestamp"] == "123"
+        assert headers["X-Dograh-Signature"].startswith("v1=")
+
+    @pytest.mark.asyncio
+    async def test_external_tool_request_does_not_receive_identity_headers(self):
+        """Test that arbitrary external tools do not receive Dograh identity."""
+        tool = MockToolModel(
+            tool_uuid="test-uuid",
+            name="External API",
+            description="External customer API",
+            category="http_api",
+            definition={
+                "schema_version": 1,
+                "type": "http_api",
+                "config": {
+                    "method": "POST",
+                    "url": "https://api.example.com/data",
+                    "timeout_ms": 5000,
+                },
+            },
+        )
+
+        with patch.dict(
+            "os.environ",
+            {
+                "DOGRAH_SIGNED_TOOL_HOSTS": "tool-server:8080",
+                "DOGRAH_TOOL_CALL_SECRET": "test-secret",
+            },
+        ):
+            with patch(
+                "api.services.workflow.tools.custom_tool.httpx.AsyncClient"
+            ) as mock_client_class:
+                mock_client = AsyncMock()
+                mock_response = Mock()
+                mock_response.status_code = 200
+                mock_response.json.return_value = {"ok": True}
+                mock_client.request.return_value = mock_response
+                mock_client_class.return_value.__aenter__.return_value = mock_client
+
+                await execute_http_tool(
+                    tool,
+                    {"data": "test"},
+                    user_id=7,
+                    organization_id=11,
+                    workflow_id=13,
+                    workflow_run_id=17,
+                )
+
+        headers = mock_client.request.call_args.kwargs["headers"]
+        assert not any(name.startswith("X-Dograh-") for name in headers)
 
     @pytest.mark.asyncio
     async def test_request_includes_auth_header_from_credential(self):

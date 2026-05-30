@@ -64,6 +64,8 @@ class PipecatEngine:
         workflow: WorkflowGraph,
         call_context_vars: dict,
         workflow_run_id: Optional[int] = None,
+        user_id: Optional[int] = None,
+        workflow_id: Optional[int] = None,
         node_transition_callback: Optional[
             Callable[[str, str, Optional[str], Optional[str], bool], Awaitable[None]]
         ] = None,
@@ -85,6 +87,8 @@ class PipecatEngine:
         self.workflow = workflow
         self._call_context_vars = call_context_vars
         self._workflow_run_id = workflow_run_id
+        self._user_id = user_id
+        self._workflow_id = workflow_id
         self._node_transition_callback = node_transition_callback
         self._initialized = False
         self._call_disposed = False

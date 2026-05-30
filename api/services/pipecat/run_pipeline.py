@@ -514,6 +514,8 @@ async def _run_pipeline(
         workflow=workflow_graph,
         call_context_vars=merged_call_context_vars,
         workflow_run_id=workflow_run_id,
+        user_id=user_id,
+        workflow_id=workflow_id,
         node_transition_callback=node_transition_callback,
         embeddings_api_key=embeddings_api_key,
         embeddings_model=embeddings_model,

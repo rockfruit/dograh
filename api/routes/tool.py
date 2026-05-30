@@ -22,7 +22,9 @@ class ToolParameter(BaseModel):
     """A parameter that the tool accepts."""
 
     name: str = Field(description="Parameter name (used as key in request body)")
-    type: str = Field(description="Parameter type: string, number, or boolean")
+    type: str = Field(
+        description="Parameter type: string, number, boolean, array, or object"
+    )
     description: str = Field(description="Description of what this parameter is for")
     required: bool = Field(
         default=True, description="Whether this parameter is required"
@@ -33,7 +35,9 @@ class PresetToolParameter(BaseModel):
     """A parameter injected by Dograh at runtime."""
 
     name: str = Field(description="Parameter name (used as key in request body)")
-    type: str = Field(description="Parameter type: string, number, or boolean")
+    type: str = Field(
+        description="Parameter type: string, number, boolean, array, or object"
+    )
     value_template: str = Field(
         description="Fixed value or template, e.g. {{initial_context.phone_number}}"
     )

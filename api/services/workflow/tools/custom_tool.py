@@ -1,8 +1,13 @@
 """Custom tool execution for user-defined HTTP API tools."""
 
+import hashlib
+import hmac
 import json
+import os
 import re
+import time
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 from loguru import logger
@@ -16,7 +21,11 @@ TYPE_MAP = {
     "string": "string",
     "number": "number",
     "boolean": "boolean",
+    "array": "array",
+    "object": "object",
 }
+
+SIGNED_TOOL_HEADER_PREFIX = "X-Dograh-"
 
 
 def tool_to_function_schema(tool: Any) -> Dict[str, Any]:
@@ -169,12 +178,104 @@ def _resolve_preset_parameters(
     return resolved
 
 
+def _signed_tool_hosts() -> set[str]:
+    """Return netlocs that should receive Dograh-signed runtime identity.
+
+    HTTP tools can point at arbitrary external APIs, so identity headers must
+    be opt-in per host. Taylor config sets this to `tool-server:8080`; external
+    customer tools should never receive Dograh user/workflow identity.
+    """
+    raw = os.environ.get("DOGRAH_SIGNED_TOOL_HOSTS", "")
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _canonical_json_bytes(value: Any) -> bytes:
+    """Return stable JSON bytes for request-body signing."""
+    if value is None:
+        return b""
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _canonical_query(url: str, params: Optional[Dict[str, Any]]) -> str:
+    """Return a stable query string from URL query params plus runtime params."""
+    pairs = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    for key, value in (params or {}).items():
+        if isinstance(value, (list, tuple)):
+            pairs.extend((key, item) for item in value)
+        else:
+            pairs.append((key, value))
+    return urlencode(sorted((str(key), str(value)) for key, value in pairs))
+
+
+def _dograh_tool_signature_headers(
+    *,
+    method: str,
+    url: str,
+    params: Optional[Dict[str, Any]],
+    body: Any,
+    user_id: Optional[int],
+    organization_id: Optional[int],
+    workflow_id: Optional[int],
+    workflow_run_id: Optional[int],
+) -> Dict[str, str]:
+    """Return signed identity headers for configured internal tool hosts."""
+    netloc = urlsplit(url).netloc
+    if netloc not in _signed_tool_hosts():
+        return {}
+
+    secret = os.environ.get("DOGRAH_TOOL_CALL_SECRET")
+    if not secret:
+        raise ValueError("DOGRAH_TOOL_CALL_SECRET is required for signed tool host")
+
+    identity = {
+        "user_id": user_id,
+        "organization_id": organization_id,
+        "workflow_id": workflow_id,
+        "workflow_run_id": workflow_run_id,
+    }
+    missing = [key for key, value in identity.items() if value is None]
+    if missing:
+        raise ValueError(f"cannot sign tool request without {', '.join(missing)}")
+
+    timestamp = str(int(time.time()))
+    body_hash = hashlib.sha256(_canonical_json_bytes(body)).hexdigest()
+    split = urlsplit(url)
+    canonical = "\n".join(
+        [
+            "v1",
+            method.upper(),
+            split.path or "/",
+            _canonical_query(url, params),
+            body_hash,
+            str(user_id),
+            str(organization_id),
+            str(workflow_id),
+            str(workflow_run_id),
+            timestamp,
+        ]
+    )
+    signature = hmac.new(
+        secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return {
+        f"{SIGNED_TOOL_HEADER_PREFIX}User-Id": str(user_id),
+        f"{SIGNED_TOOL_HEADER_PREFIX}Organization-Id": str(organization_id),
+        f"{SIGNED_TOOL_HEADER_PREFIX}Workflow-Id": str(workflow_id),
+        f"{SIGNED_TOOL_HEADER_PREFIX}Workflow-Run-Id": str(workflow_run_id),
+        f"{SIGNED_TOOL_HEADER_PREFIX}Timestamp": timestamp,
+        f"{SIGNED_TOOL_HEADER_PREFIX}Signature": f"v1={signature}",
+    }
+
+
 async def execute_http_tool(
     tool: Any,
     arguments: Dict[str, Any],
     call_context_vars: Optional[Dict[str, Any]] = None,
     gathered_context_vars: Optional[Dict[str, Any]] = None,
     organization_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    workflow_id: Optional[int] = None,
+    workflow_run_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Execute an HTTP API tool.
 
@@ -184,6 +285,9 @@ async def execute_http_tool(
         call_context_vars: Initial context variables available at runtime
         gathered_context_vars: Variables extracted during the conversation
         organization_id: Organization ID for credential lookup
+        user_id: Dograh user ID that owns the workflow run
+        workflow_id: Dograh workflow ID being executed
+        workflow_run_id: Dograh workflow run ID for this tool call
 
     Returns:
         Result dict with response data or error
@@ -237,6 +341,23 @@ async def execute_http_tool(
         body = resolved_arguments
     elif method in ("GET", "DELETE") and resolved_arguments:
         params = resolved_arguments
+
+    try:
+        headers.update(
+            _dograh_tool_signature_headers(
+                method=method,
+                url=url,
+                params=params,
+                body=body,
+                user_id=user_id,
+                organization_id=organization_id,
+                workflow_id=workflow_id,
+                workflow_run_id=workflow_run_id,
+            )
+        )
+    except ValueError as e:
+        logger.error(f"Custom tool '{tool.name}' signing error: {e}")
+        return {"status": "error", "error": str(e)}
 
     logger.info(
         f"Executing custom tool '{tool.name}' ({tool.tool_uuid}): {method} {url}"
