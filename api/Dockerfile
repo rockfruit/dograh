@@ -4,6 +4,12 @@ FROM python:3.12-slim AS builder
 
 WORKDIR /app
 
+# Dograh's local Pipecat build pulls several large provider wheels. Docker
+# builds run on variable networks, so use a longer read timeout than pip's
+# default rather than failing halfway through a valid wheel download.
+ENV PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10
+
 # Install git in builder stage (needed for pip install from git)
 RUN apt-get update && apt-get install -y \
     git \
@@ -21,10 +27,6 @@ RUN pip install --user --no-cache-dir -r requirements.txt && \
 # Copy and install pipecat from local submodule
 COPY pipecat /tmp/pipecat
 RUN pip install --user --no-cache-dir '/tmp/pipecat[cartesia,deepgram,openai,elevenlabs,groq,google,azure,sarvam,soundfile,silero,webrtc,speechmatics,openrouter,camb]' && \
-    # Swap opencv-python (pulled by pipecat[webrtc]) for opencv-python-headless
-    # to drop X11/Qt dependencies that otherwise require libxcb etc. in runner.
-    pip uninstall -y opencv-python && \
-    pip install --user --no-cache-dir opencv-python-headless && \
     # Pre-download NLTK punkt_tab tokenizer data (required by pipecat at runtime)
     python -c "import nltk; nltk.download('punkt_tab', quiet=True)" && \
     # Clean up pip cache and temporary pipecat directory
@@ -44,25 +46,18 @@ WORKDIR /ts_validator
 COPY api/mcp_server/ts_validator/package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-# Stage 3: Static ffmpeg binary (avoids apt ffmpeg pulling mesa/libllvm for
-# hardware acceleration we don't use server-side).
-FROM debian:trixie-slim AS ffmpeg-static
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl ca-certificates xz-utils \
-    && curl -fsSL -o /tmp/ffmpeg.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz \
-    && mkdir -p /tmp/ffmpeg \
-    && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg --strip-components=1 \
-    && mv /tmp/ffmpeg/ffmpeg /tmp/ffmpeg/ffprobe /usr/local/bin/ \
-    && chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
-
-# Stage 4: Runtime - Minimal image with only runtime dependencies
+# Stage 3: Runtime - Minimal image with only runtime dependencies
 FROM python:3.12-slim AS runner
 
 WORKDIR /app
 
-# Static ffmpeg + ffprobe (used by audio_converter, audio_file_cache, etc.)
-COPY --from=ffmpeg-static /usr/local/bin/ffmpeg /usr/local/bin/ffmpeg
-COPY --from=ffmpeg-static /usr/local/bin/ffprobe /usr/local/bin/ffprobe
+# ffmpeg + ffprobe are used by audio_converter and audio_file_cache. Use the
+# distro package instead of a third-party static tarball so local builds do not
+# depend on a flaky long-running download.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 # Node.js 22 binary only (ts_validator subprocess needs node >=22.6 for
 # native TypeScript stripping; see api/mcp_server/ts_bridge.py). python:3.12-slim
