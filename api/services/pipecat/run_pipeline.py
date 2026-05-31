@@ -24,6 +24,7 @@ from api.services.pipecat.pipeline_engine_callbacks_processor import (
 )
 from api.services.pipecat.pipeline_metrics_aggregator import PipelineMetricsAggregator
 from api.services.pipecat.pre_call_fetch import execute_pre_call_fetch
+from api.services.pipecat.reminder_listener import ReminderListener
 from api.services.pipecat.realtime_feedback_observer import (
     RealtimeFeedbackObserver,
     register_turn_log_handlers,
@@ -787,6 +788,11 @@ async def _run_pipeline(
 
     register_audio_data_handler(audio_buffer, workflow_run_id, in_memory_audio_buffer)
 
+    # Subscribe this live call to its user's Taylor reminder channel so a due
+    # reminder is spoken at the agent's next turn. Lives only for the call.
+    reminder_listener = ReminderListener(task, user_id)
+    await reminder_listener.start()
+
     try:
         # Run the pipeline
         loop = asyncio.get_running_loop()
@@ -796,5 +802,6 @@ async def _run_pipeline(
     except asyncio.CancelledError:
         logger.warning("Received CancelledError in _run_pipeline")
     finally:
+        await reminder_listener.stop()
         await feedback_observer.cleanup()
         logger.debug(f"Cleaned up context providers for workflow run {workflow_run_id}")
