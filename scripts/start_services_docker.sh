@@ -36,15 +36,16 @@ alembic -c "$BASE_DIR/api/alembic.ini" upgrade head
 pids=()
 
 shutdown() {
+  local exit_code="${1:-0}"
   echo "Received shutdown signal, stopping services..."
   for pid in "${pids[@]}"; do
     kill -TERM "$pid" 2>/dev/null || true
   done
   wait
-  exit 0
+  exit "$exit_code"
 }
 
-trap shutdown TERM INT
+trap 'shutdown 0' TERM INT
 
 start() {
   local name=$1
@@ -81,5 +82,5 @@ done
 ###############################################################################
 
 wait -n
-echo "A service exited; tearing down container."
-shutdown
+echo "A service exited unexpectedly; tearing down container."
+shutdown 1

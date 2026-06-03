@@ -25,6 +25,10 @@ dograh/
 
 ## Local Development
 
+Run Python tools through `uv run`, not bare `python`, `pytest`, or a manually
+activated virtualenv. This keeps interpreter and dependency resolution
+consistent across machines and avoids stale local venvs.
+
 ### Starting Services
 
 ```bash
@@ -51,8 +55,8 @@ Typical invocation:
 
 ```bash
 # Tests
-source venv/bin/activate && set -a && source api/.env.test && set +a && python -m pytest api/tests/...
+set -a && source api/.env.test && set +a && uv run --project api pytest api/tests/...
 
 # Diagnostics / scripts
-source venv/bin/activate && set -a && source api/.env && set +a && python -m api.services.admin_utils.local_exec
+set -a && source api/.env && set +a && uv run --project api python -m api.services.admin_utils.local_exec
 ```

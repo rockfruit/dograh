@@ -36,6 +36,8 @@ from api.services.campaign.circuit_breaker import circuit_breaker
 from api.tasks.arq import enqueue_job
 from api.tasks.function_names import FunctionNames
 
+RECONNECT_DELAY_SECONDS = 5
+
 
 class CampaignOrchestrator:
     """Orchestrates campaign processing, retry handling, and completion detection."""
@@ -80,26 +82,41 @@ class CampaignOrchestrator:
             await self.shutdown()
 
     async def _listen_for_events(self):
-        """Listen for campaign events and react immediately."""
-        self._pubsub = self.redis.pubsub()
-        await self._pubsub.subscribe(RedisChannel.CAMPAIGN_EVENTS.value)
-        logger.info(f"Subscribed to {RedisChannel.CAMPAIGN_EVENTS.value} channel")
+        """Listen for campaign events, reconnecting after transient Redis drops.
 
-        async for message in self._pubsub.listen():
-            if not self._running:
-                break
+        Managed Redis and Fly proxy maintenance can close long-lived pub/sub
+        sockets. Keep this process alive and resubscribe because the Docker
+        wrapper tears down the API container when any child process exits.
+        """
+        while self._running:
+            try:
+                self._pubsub = self.redis.pubsub()
+                await self._pubsub.subscribe(RedisChannel.CAMPAIGN_EVENTS.value)
+                logger.info(
+                    f"Subscribed to {RedisChannel.CAMPAIGN_EVENTS.value} channel"
+                )
 
-            if message["type"] == "message":
-                try:
-                    event = parse_campaign_event(message["data"])
-                    if event:
-                        await self._handle_event(event)
-                    else:
-                        logger.error(
-                            f"Failed to parse campaign event: {message['data']}"
-                        )
-                except Exception as e:
-                    logger.error(f"Error handling campaign event: {e}")
+                async for message in self._pubsub.listen():
+                    if not self._running:
+                        break
+
+                    if message["type"] == "message":
+                        try:
+                            event = parse_campaign_event(message["data"])
+                            if event:
+                                await self._handle_event(event)
+                            else:
+                                logger.error(
+                                    f"Failed to parse campaign event: {message['data']}"
+                                )
+                        except Exception as e:
+                            logger.error(f"Error handling campaign event: {e}")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Campaign event listener disconnected; reconnecting")
+                await self._close_pubsub()
+                await asyncio.sleep(RECONNECT_DELAY_SECONDS)
 
     async def _handle_event(self, event):
         """Handle campaign events including retry events."""
@@ -645,14 +662,20 @@ class CampaignOrchestrator:
         logger.info("Campaign Orchestrator shutting down...")
         self._running = False
 
+        await self._close_pubsub()
+
+        logger.info("Campaign Orchestrator shutdown complete")
+
+    async def _close_pubsub(self):
+        """Close the current pub/sub socket before reconnect or shutdown."""
         if self._pubsub:
             try:
                 await self._pubsub.unsubscribe(RedisChannel.CAMPAIGN_EVENTS.value)
                 await self._pubsub.aclose()
             except Exception as e:
                 logger.error(f"Error closing pubsub: {e}")
-
-        logger.info("Campaign Orchestrator shutdown complete")
+            finally:
+                self._pubsub = None
 
 
 async def main():

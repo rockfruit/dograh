@@ -117,6 +117,10 @@ curl -o docker-compose.yaml https://raw.githubusercontent.com/dograh-hq/dograh/m
 
 ### Local Development
 
+Run Python tools through `uv run --project api` instead of bare `python`,
+`pytest`, or a manually activated virtualenv. This keeps the API interpreter and
+dependencies consistent across local checkouts.
+
 Refer [Local Setup](https://docs.dograh.com/contribution/setup)
 
 ### Self-Hosted Deployment

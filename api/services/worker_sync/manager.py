@@ -17,6 +17,7 @@ from api.enums import RedisChannel
 from api.services.worker_sync.protocol import WorkerSyncEvent
 
 SyncHandler = Callable[[WorkerSyncEvent], Awaitable[None]]
+RECONNECT_DELAY_SECONDS = 5
 
 
 class WorkerSyncManager:
@@ -46,8 +47,6 @@ class WorkerSyncManager:
     async def start(self):
         """Open a dedicated Redis connection and start the background listener."""
         self._redis = await aioredis.from_url(self._redis_url, decode_responses=True)
-        self._pubsub = self._redis.pubsub()
-        await self._pubsub.subscribe(RedisChannel.WORKER_SYNC.value)
         self._listener_task = asyncio.create_task(self._listen())
         logger.info("WorkerSyncManager started")
 
@@ -59,38 +58,62 @@ class WorkerSyncManager:
                 await self._listener_task
             except asyncio.CancelledError:
                 pass
-        if self._pubsub:
-            await self._pubsub.unsubscribe(RedisChannel.WORKER_SYNC.value)
-            await self._pubsub.close()
+        await self._close_pubsub()
         if self._redis:
             await self._redis.close()
         logger.info("WorkerSyncManager stopped")
 
     async def _listen(self):
-        """Background loop: receive events and dispatch to handlers."""
-        try:
-            async for message in self._pubsub.listen():
-                if message["type"] != "message":
-                    continue
-                event = WorkerSyncEvent.from_json(message["data"])
-                if not event:
-                    continue
-                handler = self._handlers.get(event.event_type)
-                if handler:
-                    try:
-                        await handler(event)
-                    except Exception:
-                        logger.exception(
-                            f"Worker sync handler error: {event.event_type}"
-                        )
-                else:
-                    logger.warning(
-                        f"No handler for worker sync event: {event.event_type}"
+        """Receive pub/sub events forever, reconnecting after transient Redis drops.
+
+        Fly/managed Redis can close long-lived pub/sub sockets during proxy or
+        server maintenance. Losing this listener should temporarily delay
+        cross-worker state refresh, not terminate the API worker that owns it.
+        """
+        while True:
+            try:
+                if self._redis is None:
+                    self._redis = await aioredis.from_url(
+                        self._redis_url, decode_responses=True
                     )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Worker sync listener crashed")
+                self._pubsub = self._redis.pubsub()
+                await self._pubsub.subscribe(RedisChannel.WORKER_SYNC.value)
+
+                async for message in self._pubsub.listen():
+                    if message["type"] != "message":
+                        continue
+                    event = WorkerSyncEvent.from_json(message["data"])
+                    if not event:
+                        continue
+                    handler = self._handlers.get(event.event_type)
+                    if handler:
+                        try:
+                            await handler(event)
+                        except Exception:
+                            logger.exception(
+                                f"Worker sync handler error: {event.event_type}"
+                            )
+                    else:
+                        logger.warning(
+                            f"No handler for worker sync event: {event.event_type}"
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Worker sync listener disconnected; reconnecting")
+                await self._close_pubsub()
+                await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+
+    async def _close_pubsub(self):
+        """Close the current pub/sub socket before opening a replacement."""
+        if self._pubsub:
+            try:
+                await self._pubsub.unsubscribe(RedisChannel.WORKER_SYNC.value)
+                await self._pubsub.close()
+            except Exception:
+                logger.exception("Error closing worker sync pubsub")
+            finally:
+                self._pubsub = None
 
 
 # Module-level singleton, initialized in app lifespan

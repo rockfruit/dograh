@@ -61,6 +61,10 @@ If a route's handler does not have access to an `organization_id` (e.g. webhook 
 
 ## Development
 
+Run Python commands through `uv run --project api`, not bare `python`,
+`pytest`, or an activated venv. This repo can have stale local venvs; `uv run`
+keeps interpreter and dependency resolution consistent.
+
 ```bash
-uvicorn api.app:app --reload --port 8000
+uv run --project api uvicorn api.app:app --reload --port 8000
 ```
